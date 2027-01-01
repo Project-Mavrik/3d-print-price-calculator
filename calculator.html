@@ -23,7 +23,7 @@
 *{box-sizing:border-box;margin:0}
 html,body{height:100%}
 body{background:var(--background);color:var(--foreground);font:400 14px/1.4 Geist,"Segoe UI",system-ui,sans-serif;
-  -webkit-font-smoothing:antialiased;display:grid;grid-template-columns:minmax(0,1fr);place-items:center;user-select:none}
+  -webkit-font-smoothing:antialiased;display:grid;grid-template-columns:minmax(0,1fr);place-items:safe center center;user-select:none}
 main,form{width:100%;max-width:400px;padding:22px;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 12px}
 .wide{grid-column:1/-1}
 [hidden]{display:none!important}
@@ -66,6 +66,23 @@ output{font-variant-numeric:tabular-nums;user-select:text}
 .final output{display:block;font-size:52px;line-height:1.1;font-weight:600;letter-spacing:-.035em;margin-top:2px;
   color:var(--primary);transition:color .3s;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .empty .final output,.empty .cost output{color:#77716d}
+
+#more{display:flex;align-items:center;gap:6px;height:auto;margin:12px 0 -4px -4px;padding:4px;border:0;border-radius:6px;background:none;
+  color:var(--muted);font-size:13px}
+#more:hover{background:none;color:var(--foreground)}
+#more svg{width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;transition:transform .3s var(--ease)}
+#more[aria-expanded=true] svg{transform:rotate(180deg)}
+.empty #more{visibility:hidden}
+.breakdown{display:grid;grid-template-rows:0fr;opacity:0;visibility:hidden;transition:grid-template-rows .35s var(--ease),opacity .25s,visibility .35s}
+.breakdown.open{grid-template-rows:1fr;opacity:1;visibility:visible}
+.breakdown>div{overflow:hidden;min-height:0}
+.breakdown h2{font-size:13px;font-weight:600;padding-top:16px}
+.breakdown dl{font-size:13px}
+.breakdown dl div{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding-top:7px}
+.breakdown dt small{color:var(--muted);font-size:12px;margin-left:6px}
+.breakdown dd{margin:0;font-variant-numeric:tabular-nums;user-select:text}
+.breakdown .total{margin-top:8px;border-top:1px solid var(--border);font-weight:600}
+.breakdown .earn dd{color:var(--primary)}
 
 /* Magic UI border beam, one lap each time the price settles */
 .beam{position:absolute;inset:-1px;border-radius:inherit;border:1.5px solid transparent;pointer-events:none;
@@ -111,6 +128,12 @@ button:focus-visible{border-color:var(--primary);box-shadow:0 0 0 3px var(--ring
     <div class="beam" id="beam"><i></i></div>
     <div class="cost"><span>Cost</span><output id="cost">0.00</output></div>
     <div class="final"><span>Final price</span><output id="price">0</output></div>
+    <button id="more" type="button" aria-expanded="false" aria-controls="breakdown">Detailed Breakdown
+      <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4"/></svg></button>
+    <div class="breakdown" id="breakdown"><div>
+      <h2>What you spend</h2><dl id="spend"></dl>
+      <h2>What you earn</h2><dl id="earn"></dl>
+    </div></div>
   </section>
   <p class="note wide" id="setup" hidden>Enter your own costs first: press My costs.</p>
   <button class="wide" id="clear" type="button">Clear</button>
@@ -157,20 +180,73 @@ const inputs = [$("grams"), $("hours"), $("minutes")];
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 
 // Your costs, as typed on the "My costs" screen and saved in this browser. null until you save them.
-let costs = null;
-try { costs = JSON.parse(localStorage.getItem(STORE)); } catch { /* storage is off: costs last until you close the page */ }
+let costs = null, loaded = false;
+// Called shortly after the page opens: Chromium can report empty storage to a local file that reads it any sooner.
+function loadCosts() {
+  try { costs ??= JSON.parse(localStorage.getItem(STORE)); } catch { /* storage is off: costs last until you close the page */ }
+  loaded = true;
+}
 
 const num = key => Number(costs[key]) || 0;
 
+const round2 = n => Math.round((n + Number.EPSILON) * 100) / 100;
+const money = (n, decimals = 2) => (costs?.currency ?? "") + n.toFixed(decimals);
+
 function calculate(grams, hours, minutes) {
-  const perHour = num("electricity") + num("wear") + num("machine");
-  const material = grams * num("filament") / 1000;
-  const time = (hours + minutes / 60) * perHour;
-  const cost = (material + time) * (1 + num("failure") / 100) + num("packing");
+  const time = hours + minutes / 60;
+  const parts = {
+    filament: grams * num("filament") / 1000,
+    electricity: time * num("electricity"),
+    wear: time * num("wear"),
+    machine: time * num("machine"),
+  };
+  const printing = parts.filament + parts.electricity + parts.wear + parts.machine;
+  const cost = printing * (1 + num("failure") / 100) + num("packing");
   const exact = cost * (1 + num("profit") / 100);
   const step = num("rounding") || 0.01;
   // toFixed first, so a crumb like 110.00000000000001 doesn't round up to 111
-  return { cost, price: Math.ceil(Number((exact / step).toFixed(6))) * step };
+  return { parts, cost: round2(cost), price: Math.ceil(Number((exact / step).toFixed(6))) * step };
+}
+
+// Every line is rounded to 2 decimals. The failed prints and rounding up lines take what is left,
+// so the lines always add up to the cost and price shown. Costs you left blank are not listed.
+function showBreakdown({ parts, cost, price }, [grams, hours, minutes]) {
+  const mins = round2(hours * 60 + minutes), h = Math.floor(mins / 60), m = round2(mins % 60);
+  const time = [h && `${h} h`, m && `${m} min`].filter(Boolean).join(" ") || "0 h";
+  const perHour = key => `${time} × ${costs.currency}${costs[key]}/h`;
+  const line = Object.fromEntries(Object.entries(parts).map(([key, n]) => [key, round2(n)]));
+  const packing = round2(num("packing"));
+  let failed = round2(cost - packing - Object.values(line).reduce((a, b) => a + b));
+  if (!num("failure") || failed < 0) {  // only a rounding crumb: put it on the biggest line
+    const biggest = Object.keys(line).reduce((a, b) => line[b] > line[a] ? b : a);
+    line[biggest] = round2(line[biggest] + failed);
+    failed = 0;
+  }
+  const earned = round2(price - cost);
+  const profit = Math.min(round2(cost * num("profit") / 100), earned);
+  const fill = (id, rows) => $(id).replaceChildren(...rows.filter(row => row[2] || row[3]).map(([name, note, amount, kind]) => {
+    const row = document.createElement("div"), dt = document.createElement("dt"), dd = document.createElement("dd");
+    if (kind) row.className = kind;
+    dt.textContent = name;
+    if (note) dt.append(Object.assign(document.createElement("small"), { textContent: note }));
+    dd.textContent = money(amount);
+    row.append(dt, dd);
+    return row;
+  }));
+  fill("spend", [
+    ["Filament", `${grams} g × ${costs.currency}${costs.filament}/kg`, line.filament],
+    ["Electricity", perHour("electricity"), line.electricity],
+    ["Nozzles and wear", perHour("wear"), line.wear],
+    ["Printer time", perHour("machine"), line.machine],
+    ["Failed prints", `${costs.failure}% extra`, failed],
+    ["Packing", "", packing],
+    ["Total cost", "", cost, "total"],
+  ]);
+  fill("earn", [
+    ["Profit", `${costs.profit}% of cost`, profit],
+    ["Rounding up", "", round2(earned - profit)],
+    ["You earn", "", earned, "total earn"],
+  ]);
 }
 
 // Blank counts as 0. Anything that isn't a plain positive number gives NaN.
@@ -184,7 +260,7 @@ function read(input) {
 // Number ticker: rolls from the number on screen to the new one
 function ticker(el, decimals) {  // decimals is a function, because rounding can change
   let shown = 0, frame;
-  const draw = n => { shown = n; el.textContent = (costs?.currency ?? "") + n.toFixed(decimals()); };
+  const draw = n => { shown = n; el.textContent = money(n, decimals()); };
   return target => {
     cancelAnimationFrame(frame);
     if (still.matches) return draw(target);
@@ -199,12 +275,14 @@ function ticker(el, decimals) {  // decimals is a function, because rounding can
 const showCost = ticker($("cost"), () => 2);
 const showPrice = ticker($("price"), () => costs && num("rounding") && Number.isInteger(num("rounding")) ? 0 : 2);
 
-let settle, typing;
+let settle, typing, fitting;
 function update() {
   const values = inputs.map(read);
   const ready = costs && !values.some(Number.isNaN) && values.some(v => v > 0);
-  const { cost, price } = ready ? calculate(...values) : { cost: 0, price: 0 };
-  $("setup").hidden = Boolean(costs);
+  const result = ready ? calculate(...values) : { cost: 0, price: 0 };
+  const { cost, price } = result;
+  if (ready) showBreakdown(result, values); else toggleBreakdown(false);
+  $("setup").hidden = !loaded || Boolean(costs);
   $("card").classList.toggle("empty", !ready);
   showCost(cost); showPrice(price);
   clearTimeout(settle);
@@ -228,6 +306,16 @@ document.querySelectorAll("input").forEach(input => {
   input.parentElement.addEventListener("mousedown", e => { if (e.target !== input) { e.preventDefault(); input.focus(); } });
 });
 $("clear").addEventListener("click", () => { inputs.forEach(i => i.value = ""); update(); inputs[0].focus(); });
+
+function toggleBreakdown(open) {
+  if (open === $("breakdown").classList.contains("open")) return;
+  $("breakdown").classList.toggle("open", open);
+  $("more").setAttribute("aria-expanded", open);
+  clearTimeout(fitting);
+  // grow the window before the list opens, shrink it after the list closes
+  if (open) fit(); else fitting = setTimeout(fit, still.matches ? 0 : 350);
+}
+$("more").addEventListener("click", () => toggleBreakdown(!$("breakdown").classList.contains("open")));
 
 // "My costs" screen
 const setting = key => $("s-" + key);
@@ -272,10 +360,17 @@ addEventListener("keydown", e => {
 // Fit the app window to what it shows (does nothing in a normal browser tab)
 function fit() {
   const panel = $("settings").hidden ? $("calculator") : $("settings");
-  resizeTo(384 + outerWidth - innerWidth, panel.offsetHeight + outerHeight - innerHeight);
+  const list = $("breakdown"), full = list.classList.contains("open") ? list.firstElementChild.scrollHeight : 0;
+  const height = panel.offsetHeight + (panel.contains(list) ? full - list.offsetHeight : 0) + outerHeight - innerHeight;
+  resizeTo(384 + outerWidth - innerWidth, Math.min(height, screen.availHeight));
+  const over = screenY + height - (screen.availTop ?? 0) - screen.availHeight;
+  if (over > 0) moveTo(screenX, Math.max(screen.availTop ?? 0, screenY - over));
 }
 update();
-addEventListener("load", () => setTimeout(() => { fit(); inputs[0].focus(); }, 60));
+addEventListener("load", () => {
+  setTimeout(() => { fit(); inputs[0].focus(); }, 60);
+  setTimeout(() => { loadCosts(); update(); fit(); }, 250);
+});
 </script>
 </body>
 </html>

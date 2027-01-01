@@ -51,6 +51,12 @@ cost        = (100 × 20 ÷ 1000 + 4 × 0.65) × 1.10 + 0.50 = 5.56
 final price = 5.56 × 1.20 = 6.67, rounded up to 7.00
 ```
 
+## See where the money goes
+
+Press **Detailed Breakdown** under the final price to see what you spend on each part of a print and what you earn from it. Costs you left blank are not listed.
+
+![The breakdown of a $7.00 print: $5.56 of costs, line by line, and $1.44 earned](images/breakdown.png)
+
 ## Tips
 
 - **Enter** moves to the next box. In its own window, **Esc** closes the calculator.
